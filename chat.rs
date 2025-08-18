@@ -18,6 +18,8 @@ use sha2::{Sha256, Digest};
 use base64::{Engine as _, engine::general_purpose};
 mod config;
 use config::*;
+mod server_config;
+use server_config::*;
 
 type TlsStream = StreamOwned<ServerConnection, TcpStream>;
 
@@ -34,6 +36,7 @@ struct ChatUser {
     message_sender: Sender<String>,
     last_seen: Instant,
     state: String,
+    last_nick_change: Option<Instant>,
 }
 
 type SharedUsers = Arc<Mutex<HashMap<usize, ChatUser>>>;
@@ -334,9 +337,14 @@ fn sanitize_message(input: &str) -> Option<String> {
 }
 
 fn sanitize_nickname(input: &str) -> Option<String> {
-    let re = Regex::new(r"^[a-zA-Z0-9_]+$").unwrap(); // Allow underscores
-    if input.len() <= 16 && input.len() >= 1 && re.is_match(input) {
-        Some(input.to_string())
+    // Keep only allowed characters and trim whitespace/non-printables
+    let cleaned: String = input
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+
+    if (1..=16).contains(&cleaned.len()) {
+        Some(cleaned)
     } else {
         None
     }
@@ -362,6 +370,7 @@ fn handle_client(user_id: usize, mut tls_stream: TlsStream, users: SharedUsers, 
             message_sender,
             last_seen: Instant::now(),
             state: "connected".to_string(),
+            last_nick_change: None,
         });
     }
 
@@ -447,15 +456,46 @@ fn handle_client(user_id: usize, mut tls_stream: TlsStream, users: SharedUsers, 
                             };
 
                             if sanitized.starts_with(COMMAND_NICK) && sanitized.len() > COMMAND_NICK.len() {
-                                let new_nick = sanitized.trim_start_matches(COMMAND_NICK).trim();
-                                match sanitize_nickname(new_nick) {
+                                let new_nick_raw = sanitized.trim_start_matches(COMMAND_NICK).trim();
+                                match sanitize_nickname(new_nick_raw) {
                                     Some(nick) => {
+                                        // Reject duplicate nickname
+                                        {
+                                            let users_lock = users.lock().unwrap();
+                                            if users_lock.values().any(|u| u.nickname.eq_ignore_ascii_case(&nick)) {
+                                                // Send signed error response back to client
+                                                let msg = format!("Error: Nickname '{}' is already in use.", nick);
+                                                if let Err(e) = message_manager.send_signed_response(&msg, user_id, &users) {
+                                                    debug_log(&format!("Failed to send signed nickname duplicate error: {}", e));
+                                                }
+                                                continue;
+                                            }
+                                        }
+
+                                        // Enforce nickname change cooldown
+                                        {
+                                            let users_lock = users.lock().unwrap();
+                                            if let Some(u) = users_lock.get(&user_id) {
+                                                if let Some(last) = u.last_nick_change {
+                                                    if last.elapsed().as_secs() < MAX_NICK_CHANGE_SECONDS {
+                                                        let remain = MAX_NICK_CHANGE_SECONDS - last.elapsed().as_secs();
+                                                        let msg = format!("Error: Nickname recently changed. Try again in {}s.", remain);
+                                                        if let Err(e) = message_manager.send_signed_response(&msg, user_id, &users) {
+                                                            debug_log(&format!("Failed to send nick cooldown message: {}", e));
+                                                        }
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                        }
+
                                         let old_nick = {
                                             let mut users_lock = users.lock().unwrap();
                                             if let Some(user) = users_lock.get_mut(&user_id) {
                                                 let old = user.nickname.clone();
                                                 user.nickname = nick.clone();
                                                 user.last_seen = Instant::now();
+                                                user.last_nick_change = Some(Instant::now());
                                                 old
                                             } else {
                                                 continue;
@@ -480,9 +520,9 @@ fn handle_client(user_id: usize, mut tls_stream: TlsStream, users: SharedUsers, 
                                         }
                                     }
                                     None => {
-                                        println!("Invalid nickname from user {}: {}", user_id, new_nick);
+                                        println!("Invalid nickname from user {}: {}", user_id, new_nick_raw);
                                         // Send signed error response back to client
-                                        if let Err(e) = message_manager.send_signed_response(&format!("Error: Invalid nickname '{}'. Use 1-16 alphanumeric characters only.", new_nick), user_id, &users) {
+                                        if let Err(e) = message_manager.send_signed_response(&format!("Error: Invalid nickname '{}'. Use 1-16 alphanumeric characters only.", new_nick_raw), user_id, &users) {
                                             debug_log(&format!("Failed to send signed nickname error: {}", e));
                                         }
                                     }
@@ -536,6 +576,10 @@ fn handle_client(user_id: usize, mut tls_stream: TlsStream, users: SharedUsers, 
                                     let signed_welcome = "🔐 Secure connection established! All messages are now signed and verified.";
                                     if let Err(e) = message_manager.send_signed_response(&signed_welcome, user_id, &users) {
                                         debug_log(&format!("Failed to send signed welcome: {}", e));
+                                    }
+                                    // Send an immediate roster snapshot to the registering user
+                                    if let Ok(event) = generate_roster_snapshot_event(&users) {
+                                        let _ = message_manager.send_user_event(&event, user_id, &users);
                                     }
                                 } else {
                                     println!("Invalid key format from user {}: {}", user_id, key_part);

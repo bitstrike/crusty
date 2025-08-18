@@ -246,8 +246,16 @@ impl UnifiedMessageProcessor {
     }
 
     fn process_server_message(&mut self, msg: String) -> ProcessedMessage {
+        // Unwrap signed payload if present
+        let mut payload = msg;
+        if is_signed_message(&payload) {
+            if let Some(inner) = extract_signed_content(&payload) {
+                payload = inner;
+            }
+        }
+
         // Handle key registration success - only update status, don't show in chat
-        if msg.contains(RESPONSE_KEY_REGISTERED) {
+        if payload.contains(RESPONSE_KEY_REGISTERED) {
             self.key_registered = true;
             self.status = "✅ Signing key registered with server".to_string();
             debug_log("🔑 Client signing key registered successfully");
@@ -255,17 +263,17 @@ impl UnifiedMessageProcessor {
         }
         
         // Handle event-driven messages from server
-        if let Ok(event) = serde_json::from_str::<ServerEvent>(&msg) {
+        if let Ok(event) = serde_json::from_str::<ServerEvent>(&payload) {
             return self.handle_server_event(event);
         }
         
         // Add normal messages to chat history
-        self.messages.push_back(msg.clone());
+        self.messages.push_back(payload.clone());
         if self.messages.len() > TUI_MAX_SCROLLBACK {
             self.messages.pop_front();
         }
         
-        ProcessedMessage::ChatMessage(msg)
+        ProcessedMessage::ChatMessage(payload)
     }
 
     fn handle_server_event(&mut self, event: ServerEvent) -> ProcessedMessage {
@@ -273,25 +281,25 @@ impl UnifiedMessageProcessor {
             ServerEvent::UserJoin { nickname, .. } => {
                 let join_msg = format!("*** {} joined the chat ***", nickname);
                 self.messages.push_back(join_msg.clone());
-                self.update_user_list();
+                self.apply_event_to_roster(&ServerEvent::UserJoin { user_id: 0, nickname: nickname.clone(), timestamp: 0 });
                 ProcessedMessage::ChatMessage(join_msg)
             },
             ServerEvent::UserLeave { nickname, reason, .. } => {
                 let leave_msg = format!("*** {} left the chat ({}) ***", nickname, reason);
                 self.messages.push_back(leave_msg.clone());
-                self.update_user_list();
+                self.apply_event_to_roster(&ServerEvent::UserLeave { user_id: 0, nickname: nickname.clone(), reason, timestamp: 0 });
                 ProcessedMessage::ChatMessage(leave_msg)
             },
             ServerEvent::UserTimeout { nickname, .. } => {
                 let timeout_msg = format!("*** {} timed out and left the chat ***", nickname);
                 self.messages.push_back(timeout_msg.clone());
-                self.update_user_list();
+                self.apply_event_to_roster(&ServerEvent::UserLeave { user_id: 0, nickname: nickname.clone(), reason: "timeout".to_string(), timestamp: 0 });
                 ProcessedMessage::ChatMessage(timeout_msg)
             },
             ServerEvent::NicknameChange { old_nickname, new_nickname, .. } => {
                 let change_msg = format!("*** {} is now known as {} ***", old_nickname, new_nickname);
                 self.messages.push_back(change_msg.clone());
-                self.update_user_list();
+                self.apply_event_to_roster(&ServerEvent::NicknameChange { user_id: 0, old_nickname, new_nickname, timestamp: 0 });
                 ProcessedMessage::ChatMessage(change_msg)
             },
             ServerEvent::RosterSnapshot { users, total_users, .. } => {
@@ -331,13 +339,35 @@ impl UnifiedMessageProcessor {
         }
     }
 
-    fn update_user_list(&mut self) {
-        self.status = "🔄 Updating user list...".to_string();
-    }
-
     fn update_roster_from_snapshot(&mut self, users: Vec<config::UserStatus>) {
         self.users = users.into_iter().map(|u| u.nickname).collect();
         debug_log(&format!("Updated roster: {} users", self.users.len()));
+    }
+
+    fn apply_event_to_roster(&mut self, event: &ServerEvent) {
+        // Only adjust data; drawing is gated by TUI_SHOW_ROSTER in ui()
+        match event {
+            ServerEvent::UserJoin { nickname, .. } => {
+                if !self.users.iter().any(|n| n == nickname) {
+                    self.users.push(nickname.clone());
+                }
+            }
+            ServerEvent::UserLeave { nickname, .. } => {
+                self.users.retain(|n| n != nickname);
+            }
+            ServerEvent::NicknameChange { old_nickname, new_nickname, .. } => {
+                for n in &mut self.users {
+                    if n == old_nickname {
+                        *n = new_nickname.clone();
+                    }
+                }
+                if !self.users.iter().any(|n| n == new_nickname) {
+                    self.users.push(new_nickname.clone());
+                }
+            }
+            _ => {}
+        }
+        self.users.sort();
     }
 
     fn sign_and_send_message(&self, message: &str, tx: &Sender<String>) -> Result<(), Box<dyn std::error::Error>> {
@@ -664,7 +694,20 @@ impl TuiChatClient {
                                         if let Some(rest) = message.strip_prefix("/nick ") {
                                             let new_nick = rest.trim();
                                             if !new_nick.is_empty() {
+                                                // Update local nickname
+                                                let old_nick = std::mem::take(&mut self.processor.nickname);
                                                 self.processor.nickname = new_nick.to_string();
+                                                // Update roster list locally so pane reflects change immediately
+                                                // (server excludes sender from NicknameChange broadcast)
+                                                for n in &mut self.processor.users {
+                                                    if *n == old_nick {
+                                                        *n = new_nick.to_string();
+                                                    }
+                                                }
+                                                if !self.processor.users.iter().any(|n| n == new_nick) {
+                                                    self.processor.users.push(new_nick.to_string());
+                                                }
+                                                self.processor.users.sort();
                                             }
                                         }
                                         // If it's not a command, append our own message locally
@@ -823,7 +866,16 @@ impl TuiChatClient {
             
             if start_idx < end_idx {
                 self.processor.messages.range(start_idx..end_idx)
-                    .map(|m| ListItem::new(Line::from(Span::raw(m))))
+                    .map(|m| {
+                        let style = if m.starts_with("Error:") {
+                            Style::default().fg(Color::Rgb(TUI_COLOR_SERVER_ERROR.0, TUI_COLOR_SERVER_ERROR.1, TUI_COLOR_SERVER_ERROR.2))
+                        } else if m.starts_with('{') || m.starts_with("🔐") || m.starts_with("📋") {
+                            Style::default().fg(Color::Rgb(TUI_COLOR_SERVER_INFO.0, TUI_COLOR_SERVER_INFO.1, TUI_COLOR_SERVER_INFO.2))
+                        } else {
+                            Style::default().fg(Color::Rgb(TUI_COLOR_TEXT.0, TUI_COLOR_TEXT.1, TUI_COLOR_TEXT.2))
+                        };
+                        ListItem::new(Line::styled(m.clone(), style))
+                    })
                     .collect()
             } else {
                 vec![]
