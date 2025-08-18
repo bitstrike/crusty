@@ -784,7 +784,11 @@ impl TuiChatClient {
     fn ui(&self, f: &mut Frame) {
         let main_chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(3), Constraint::Length(1)].as_ref())
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(TUI_INPUT_HEIGHT),
+                Constraint::Length(TUI_STATUS_HEIGHT),
+            ].as_ref())
             .split(f.size());
 
         // Calculate visible message range based on scroll offset and available height
@@ -810,15 +814,18 @@ impl TuiChatClient {
             }
         };
 
-        let scroll_indicator = if !self.auto_scroll && self.scroll_offset > 0 {
-            format!(" Chat - {} (↑{}) ", self.processor.nickname, self.scroll_offset)
-                        } else {
-            format!(" Chat - {} ", self.processor.nickname)
+        let chat_title_base = if !self.auto_scroll && self.scroll_offset > 0 {
+            format!(" {} {} (↑{}) ", ICON_CHAT, TUI_TITLE_CHAT, self.scroll_offset)
+        } else {
+            format!(" {} {} ", ICON_CHAT, TUI_TITLE_CHAT)
         };
+        let scroll_indicator = format!("{} - {}", chat_title_base, self.processor.nickname);
 
         let messages_block = Block::default()
             .borders(Borders::ALL)
-            .title(scroll_indicator);
+            .title(scroll_indicator)
+            .border_style(Style::default().fg(Color::Rgb(TUI_COLOR_BORDER.0, TUI_COLOR_BORDER.1, TUI_COLOR_BORDER.2)))
+            .title_style(Style::default().fg(Color::Rgb(TUI_COLOR_CHAT_TITLE.0, TUI_COLOR_CHAT_TITLE.1, TUI_COLOR_CHAT_TITLE.2)));
 
         let messages_list = List::new(visible_messages).block(messages_block);
         f.render_widget(messages_list, main_chunks[0]);
@@ -831,7 +838,9 @@ impl TuiChatClient {
 
         let input_block = Block::default()
             .borders(Borders::ALL)
-            .title(" Type message (↑↓ scroll, Ctrl+Q quit) ");
+            .title(format!(" {} {} ", ICON_INPUT, TUI_TITLE_INPUT))
+            .border_style(Style::default().fg(Color::Rgb(TUI_COLOR_BORDER.0, TUI_COLOR_BORDER.1, TUI_COLOR_BORDER.2)))
+            .title_style(Style::default().fg(Color::Rgb(TUI_COLOR_INPUT_TITLE.0, TUI_COLOR_INPUT_TITLE.1, TUI_COLOR_INPUT_TITLE.2)));
 
         let input_paragraph = Paragraph::new(input_with_cursor)
             .block(input_block)
@@ -840,19 +849,16 @@ impl TuiChatClient {
         f.render_widget(input_paragraph, main_chunks[1]);
 
         // Status
-        let cert_indicator = if self.connection.allow_self_signed {
-            "⚠️ SS cert"
-                } else {
-            "🔒 Cert"
-        };
+        let cert_indicator = if self.connection.allow_self_signed { ICON_CERT_SELF } else { ICON_CERT_OK };
         
-        let status_bar = Paragraph::new(format!(" {} | Key: {} | Cert: {} | {}", 
+        let status_bar = Paragraph::new(format!(" {} {} | Key: {} | Cert: {} | {}", 
+            ICON_STATUS,
             self.processor.status,
             if self.processor.key_registered { "✅" } else { "❌" },
             CERT_PATH,
             cert_indicator
         ))
-        .style(Style::default().fg(Color::Cyan));
+        .style(Style::default().fg(Color::Rgb(TUI_COLOR_STATUS.0, TUI_COLOR_STATUS.1, TUI_COLOR_STATUS.2)));
 
         f.render_widget(status_bar, main_chunks[2]);
     }
