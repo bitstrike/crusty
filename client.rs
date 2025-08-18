@@ -16,6 +16,8 @@ use base64::{Engine as _, engine::general_purpose};
 use pbkdf2::pbkdf2_hmac_array;
 mod config;
 use config::*;
+mod client_config;
+use client_config::*;
 
 type TlsStream = StreamOwned<ClientConnection, TcpStream>;
 
