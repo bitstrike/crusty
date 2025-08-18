@@ -261,7 +261,7 @@ impl UnifiedMessageProcessor {
         
         // Add normal messages to chat history
         self.messages.push_back(msg.clone());
-        if self.messages.len() > MAX_CHAT_HISTORY_LINES {
+        if self.messages.len() > TUI_MAX_SCROLLBACK {
             self.messages.pop_front();
         }
         
@@ -671,7 +671,7 @@ impl TuiChatClient {
                                         if !message.starts_with('/') {
                                             let display = format!("[{}]: {}", self.processor.nickname, message);
                                             self.processor.messages.push_back(display);
-                                            if self.processor.messages.len() > MAX_CHAT_HISTORY_LINES {
+                                            if self.processor.messages.len() > TUI_MAX_SCROLLBACK {
                                                 self.processor.messages.pop_front();
                                             }
                                             if self.auto_scroll {
@@ -793,6 +793,20 @@ impl TuiChatClient {
             ].as_ref())
             .split(f.size());
 
+        // Optionally split the main chat area into [chat | roster]
+        let (chat_area, roster_area_opt) = if TUI_SHOW_ROSTER {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Min(1),
+                    Constraint::Length(TUI_ROSTER_WIDTH),
+                ].as_ref())
+                .split(main_chunks[0]);
+            (cols[0], Some(cols[1]))
+        } else {
+            (main_chunks[0], None)
+        };
+
         // Calculate visible message range based on scroll offset and available height
         let available_height = main_chunks[0].height.saturating_sub(2) as usize; // Account for borders
         let total_messages = self.processor.messages.len();
@@ -829,8 +843,32 @@ impl TuiChatClient {
             .border_style(Style::default().fg(Color::Rgb(TUI_COLOR_BORDER.0, TUI_COLOR_BORDER.1, TUI_COLOR_BORDER.2)))
             .title_style(Style::default().fg(Color::Rgb(TUI_COLOR_CHAT_TITLE.0, TUI_COLOR_CHAT_TITLE.1, TUI_COLOR_CHAT_TITLE.2)));
 
-        let messages_list = List::new(visible_messages).block(messages_block);
-        f.render_widget(messages_list, main_chunks[0]);
+        let messages_list = List::new(visible_messages)
+            .block(messages_block)
+            .style(Style::default().fg(Color::Rgb(TUI_COLOR_TEXT.0, TUI_COLOR_TEXT.1, TUI_COLOR_TEXT.2)));
+        f.render_widget(messages_list, chat_area);
+
+        // Roster pane (optional)
+        if let Some(roster_area) = roster_area_opt {
+            let mut users = self.processor.users.clone();
+            users.sort();
+            let roster_items: Vec<ListItem> = users
+                .into_iter()
+                .map(|u| ListItem::new(Line::from(Span::raw(u))))
+                .collect();
+
+            let roster_block = Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" {} {} ", ICON_ROSTER, TUI_TITLE_ROSTER))
+                .border_style(Style::default().fg(Color::Rgb(TUI_COLOR_BORDER.0, TUI_COLOR_BORDER.1, TUI_COLOR_BORDER.2)))
+                .title_style(Style::default().fg(Color::Rgb(TUI_COLOR_CHAT_TITLE.0, TUI_COLOR_CHAT_TITLE.1, TUI_COLOR_CHAT_TITLE.2)));
+
+            let roster_list = List::new(roster_items)
+                .block(roster_block)
+                .style(Style::default().fg(Color::Rgb(TUI_COLOR_TEXT.0, TUI_COLOR_TEXT.1, TUI_COLOR_TEXT.2)));
+
+            f.render_widget(roster_list, roster_area);
+        }
 
         // Input
         let mut input_with_cursor = self.input.clone();
