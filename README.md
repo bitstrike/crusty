@@ -67,14 +67,16 @@ A secure, real-time chat system built in Rust with TLS encryption, featuring bot
 2. **Connect with a client**
    ```bash
    # Terminal debug mode
-   cargo run --bin client -- --debug --server localhost:8443 --cert cert.pem
-   
+   cargo run --bin client -- --debug --server localhost:8443 --cert cert.pem --allow-self-signed
+
    # Fancy TUI interface
-   cargo run --bin client -- --tui --server localhost:8443 --cert cert.pem
-   
+   cargo run --bin client -- --tui --server localhost:8443 --cert cert.pem --allow-self-signed
+
    # Or use the Makefile
    make run-client
    ```
+
+   **Note:** The `--allow-self-signed` flag is required when connecting to a server using self-signed certificates (which is the default for development). Without this flag, the client will reject the connection for security reasons.
    
    **Additional Makefile run targets:**
    - `make dev-server` - Run server with cargo run (development mode)
